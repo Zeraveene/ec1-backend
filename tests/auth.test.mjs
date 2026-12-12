@@ -170,7 +170,7 @@ before(async () => {
     }),
   );
   db = await mf.getD1Database("DB");
-  for (const file of ["001_auth.sql", "021_device_credentials.sql", "024_browser_auth.sql", "031_identity_display_email.sql"])
+  for (const file of ["001_auth.sql", "021_device_credentials.sql", "024_browser_auth.sql", "031_identity_display_email.sql", "039_challenge_legacy_absent.sql"])
     for (const statement of (await readFile("migrations/" + file, "utf8"))
       .split(";")
       .map((s) => s.trim())

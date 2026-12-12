@@ -5,12 +5,19 @@ import { hash, now, passwordHash, random, signToken } from './crypto';
 
 type Proof={id:string;player_id:string;provider:string;subject:string;password_hash:string|null;salt:string|null;session_id:string|null;expires_at:number};
 const query=(env:Env,sql:string,...values:unknown[])=>env.DB.prepare(sql).bind(...values);
+// PlayFab classic login lookups are sometimes slow (10-20s observed). Stay below the client's 30s request timeout;
+// an expired lookup is legacy_unavailable (503) and never treated as a missing account.
+export const PLAYFAB_LOGIN_TIMEOUT_MS=25000;
 async function legacyLogin(env:Env,endpoint:string,credentials:Record<string,unknown>){
  if(env.LEGACY_MIGRATION_ENABLED!=='true')throw new AuthError('migration_disabled',403);
  if(!env.PLAYFAB_TITLE_ID||!/^[A-Za-z0-9]+$/.test(env.PLAYFAB_TITLE_ID))throw new AuthError('legacy_not_configured',503);
- let response:Response;try{response=await fetch(`https://${env.PLAYFAB_TITLE_ID}.playfabapi.com/Client/${endpoint}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({TitleId:env.PLAYFAB_TITLE_ID,CreateAccount:false,InfoRequestParameters:{GetUserAccountInfo:true},...credentials}),signal:AbortSignal.timeout(10000)});}catch{throw new AuthError('legacy_unavailable',503);}
+ let response:Response;try{response=await fetch(`https://${env.PLAYFAB_TITLE_ID}.playfabapi.com/Client/${endpoint}`,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({TitleId:env.PLAYFAB_TITLE_ID,CreateAccount:false,InfoRequestParameters:{GetUserAccountInfo:true},...credentials}),signal:AbortSignal.timeout(PLAYFAB_LOGIN_TIMEOUT_MS)});}catch{throw new AuthError('legacy_unavailable',503);}
  let result:any;try{result=await response.json();}catch{throw new AuthError('legacy_unavailable',503);}
- if(!response.ok||result.error){const rejected=new Set(['InvalidEmailOrPassword','InvalidUsernameOrPassword','AccountNotFound','GoogleOAuthNotConfiguredForTitle','InvalidGoogleToken']);if(response.status>=500||response.status===429||!rejected.has(result.error))throw new AuthError('legacy_unavailable',503);if(result.error==='GoogleOAuthNotConfiguredForTitle')throw new AuthError('legacy_not_configured',503);throw new AuthError('invalid_legacy_credentials',401);}
+ if(!response.ok||result.error){const rejected=new Set(['InvalidEmailOrPassword','InvalidUsernameOrPassword','AccountNotFound','GoogleOAuthNotConfiguredForTitle','InvalidGoogleToken']);if(response.status>=500||response.status===429||!rejected.has(result.error))throw new AuthError('legacy_unavailable',503);if(result.error==='GoogleOAuthNotConfiguredForTitle')throw new AuthError('legacy_not_configured',503);
+  // A definitive PlayFab rejection means there is no classic account to migrate. Google AccountNotFound returns null
+  // so sign-in can create a new EC1 account; email answers like native sign-in (new email players use register).
+  if(endpoint==='LoginWithGoogleAccount'){if(result.error==='AccountNotFound')return null;throw new AuthError('invalid_provider_proof',401);}
+  throw new AuthError('invalid_credentials',401);}
  const id=result.data?.PlayFabId;if(typeof id!=='string'||!/^[a-fA-F0-9]{8,32}$/.test(id))throw new AuthError('legacy_unavailable',503);
  return {id:id.toUpperCase(),account:result.data?.InfoResultPayload?.AccountInfo};
 }
@@ -26,8 +33,16 @@ export async function prepareBrowserClassicProof(env:Env,challengeId:string,subj
  if(!challenge||await query(env,"SELECT 1 FROM auth_identity WHERE provider='google' AND subject=?",subject).first())return;
  if(typeof accessToken!=='string'||!accessToken)throw new AuthError('legacy_google_browser_required',409);
  const legacy=await legacyLogin(env,'LoginWithGoogleAccount',{AccessToken:accessToken});
+ if(!legacy){await markLegacyAbsent(env,challengeId);return;}
  if(legacy.account?.GoogleInfo?.GoogleId!==subject)throw new AuthError('legacy_identity_mismatch',403);
  await putProof(env,challengeId,legacy.id,'google',subject);
+}
+async function markLegacyAbsent(env:Env,challengeId:string){
+ await query(env,"UPDATE auth_challenge SET legacy_absent=1 WHERE id=? AND provider='google' AND intent='signin' AND expires_at>?",challengeId,now()).run();
+}
+/** True only when PlayFab definitively reported no classic account for this challenge's verified Google subject. */
+export async function legacyAccountAbsent(env:Env,challengeId:string,subject:string){
+ return !!await query(env,"SELECT 1 FROM auth_challenge WHERE id=? AND provider='google' AND intent='signin' AND legacy_absent=1 AND (verified_subject=? OR browser_subject=?) AND expires_at>?",challengeId,subject,subject,now()).first();
 }
 /** Called only after native ID-token verification and challenge consumption.
  * The access token is transient provider proof, never a stored credential. */
@@ -39,12 +54,15 @@ export async function prepareNativeClassicProof(env:Env,challengeId:string,subje
  if(typeof accessToken!=='string'||accessToken.length>8192)throw new AuthError('invalid_legacy_credentials',401);
  // Lost-response retries of the same consumed challenge reuse the bound proof.
  if(await query(env,"SELECT 1 FROM classic_auth_proof WHERE id=? AND provider='google' AND subject=? AND expires_at>?",challengeId,subject,now()).first())return;
+ if(await legacyAccountAbsent(env,challengeId,subject))return;
  const legacy=await legacyLogin(env,'LoginWithGoogleAccount',{AccessToken:accessToken});
+ if(!legacy){await markLegacyAbsent(env,challengeId);return;}
  if(legacy.account?.GoogleInfo?.GoogleId!==subject)throw new AuthError('legacy_identity_mismatch',403);
  await putProof(env,challengeId,legacy.id,'google',subject);
 }
 export async function beginEmailClassic(env:Env,subject:string,password:string,deviceId:string|null){
  const legacy=await legacyLogin(env,'LoginWithEmailAddress',{Email:subject,Password:password});
+ if(!legacy)throw new AuthError('invalid_credentials',401);
  const verifiedEmail=legacy.account?.PrivateInfo?.Email;
  if(typeof verifiedEmail!=='string'||verifiedEmail.toLowerCase()!==subject)throw new AuthError('legacy_identity_mismatch',403);
  const salt=random(),id=random();await putProof(env,id,legacy.id,'email',subject,await passwordHash(password,salt),salt);

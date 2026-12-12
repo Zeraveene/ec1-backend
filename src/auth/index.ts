@@ -17,7 +17,7 @@ import { browserAuthorize, browserConfig, createBrowserAuth } from "./browser";
 import { createDiscordBridge } from "./discord-bridge";
 import { createGpgsLegacyApp } from "./gpgs-legacy";
 import { GameError } from "../game/validation";
-import { beginEmailClassic, beginClassicProof, finalizeClassic, prepareNativeClassicProof } from "./legacy-cutover";
+import { beginEmailClassic, beginClassicProof, finalizeClassic, legacyAccountAbsent, PLAYFAB_LOGIN_TIMEOUT_MS, prepareNativeClassicProof } from "./legacy-cutover";
 import {
   activeDeviceSession,
   credentialOwner,
@@ -1081,6 +1081,14 @@ function wireProviders(app: Hono<AppEnv>) {
       if (!identity) {
         if (provider === "google" && c.env.LEGACY_MIGRATION_ENABLED === "true") {
           if (!challenge.browser_transport) await prepareNativeClassicProof(c.env, challengeId, subject, b.accessToken);
+          // PlayFab confirmed there is no classic account: this is a new player, so sign-in creates the EC1 account.
+          // The bootstrap is derived from the consumed challenge so a lost-response retry reopens the same account.
+          if (await legacyAccountAbsent(c.env, challengeId, subject))
+            return c.json(await finish(await create(c.env, {
+              ...b,
+              bootstrapId: `google-signin/${challengeId}`,
+              bootstrapSecret: await mac(c.env.PLAYER_TOKEN_SECRET, `ec1/google-signin-create/v1/${challengeId}/${subject}`),
+            }, provider, subject)));
           return c.json(await beginClassicProof(c.env, challengeId, subject, typeof b.deviceId === "string" ? b.deviceId : null));
         }
         throw new AuthError("identity_not_registered", 404);
@@ -1257,7 +1265,7 @@ async function verifyLegacyEmail(
       `https://${env.PLAYFAB_TITLE_ID}.playfabapi.com/Client/LoginWithEmailAddress`,
       {
         method: "POST",
-        signal: AbortSignal.timeout(10000),
+        signal: AbortSignal.timeout(PLAYFAB_LOGIN_TIMEOUT_MS),
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           TitleId: env.PLAYFAB_TITLE_ID,
